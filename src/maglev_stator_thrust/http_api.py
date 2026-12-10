@@ -88,6 +88,14 @@ class StatorApiRouter:
                     raw_readings=readings,
                     window_span_ms=int(payload.get("window_span_ms", 60_000)),
                     batch_size=int(payload.get("batch_size", 4)),
+                    control_epoch=(
+                        int(payload["control_epoch"]) if payload.get("control_epoch") is not None else None
+                    ),
+                    late_backfill_grace_ms=(
+                        int(payload["late_backfill_grace_ms"])
+                        if payload.get("late_backfill_grace_ms") is not None
+                        else None
+                    ),
                 )
                 status = (
                     int(HTTPStatus.OK)

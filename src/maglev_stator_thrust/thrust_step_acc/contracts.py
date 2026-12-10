@@ -60,7 +60,18 @@ class MicroGradBuffer:
 
 @dataclass(frozen=True)
 class StepAudit:
-    """Audit trail for a single committed model parameter step."""
+    """Audit trail for a single committed model parameter step.
+
+    ``calibration_amplitude`` is the L2 norm of the parameter delta actually
+    applied to the thrust model (weights and bias). When the raw gradient is
+    capped by ``l2_norm_cap`` the applied delta shrinks accordingly, so this is
+    the truthful measure of how far the calibration moved, unlike the raw
+    gradient norm.
+
+    ``cumulative_clipped_steps`` and ``accumulated_samples`` are cumulative
+    counters so downstream audit stores can persist them verbatim and restore
+    the trainer across process restarts.
+    """
 
     old_version: int
     new_version: int
@@ -70,6 +81,10 @@ class StepAudit:
     was_clipped: bool
     effective_lr: float
     mean_sq_error: float
+    calibration_amplitude: float = 0.0
+    clip_ratio: float = 1.0
+    accumulated_samples: int = 0
+    cumulative_clipped_steps: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)

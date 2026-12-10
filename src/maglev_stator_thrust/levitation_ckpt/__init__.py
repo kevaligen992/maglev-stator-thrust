@@ -7,7 +7,10 @@ from .contracts import (
     IdempotencyDigestMismatch,
     OptimisticLockConflict,
     RollbackResult,
+    SampleAuditTotals,
     SegmentBatchRecord,
+    SliceAuditRecord,
+    StepAuditRecord,
 )
 from .service import LevitationCheckpointStore
 
@@ -19,5 +22,8 @@ __all__ = [
     "LevitationCheckpointStore",
     "OptimisticLockConflict",
     "RollbackResult",
+    "SampleAuditTotals",
     "SegmentBatchRecord",
+    "SliceAuditRecord",
+    "StepAuditRecord",
 ]

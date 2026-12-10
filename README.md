@@ -31,12 +31,12 @@ PYTHONPATH=src python3 -m maglev_stator_thrust.cli serve --host 127.0.0.1 --port
 
 The package `src/maglev_stator_thrust/` is organized as a strict directed acyclic graph of seven independent domain subpackages plus an orchestration layer (`pipeline.py`, `http_api.py`, `cli.py`):
 
-- `guideway_slices`: Causal headway window enforcement, padding/coasting/invalid mask exclusion, and canonical `(sector_id, substation_id, event_ts_ms, reading_id)` ordering.
+- `guideway_slices`: Causal headway window enforcement, control-epoch adjudication (revoked/future epoch rejection, bounded late-backfill grace), padding/coasting/invalid mask exclusion, and canonical `(sector_id, substation_id, event_ts_ms, reading_id)` ordering.
 - `airgap_flux_norm`: Shift-anchored centered moment alignment for levitation airgap, d/q-axis currents, and stator temperature, with zero-variance protection, empty-sector guards, and max-shifted flux-ripple confidence weights.
 - `stator_seg_reduce`: Exact rational micro-newton quantized reducer guaranteeing identical thrust ratios across single-item, micro-slice, full, shuffled, multi-sector, and padded executions, plus exact late-segment retraction.
 - `thrust_step_acc`: Quantized micro-batch electromagnetic thrust gradient accumulation with L2 norm capping, speed-band learning-rate decay, and control-version fencing.
 - `eddy_drift_fence`: Robust per-sector eddy-current braking anomaly scoring, outlier attenuation/quarantine gating, overflow-safe score normalization, and revoked-epoch enforcement.
-- `levitation_ckpt`: SQLite WAL checkpoint ledger (`levitation_versions`, `segment_batches`, `eddy_holds`) using `BEGIN IMMEDIATE` optimistic concurrency, idempotent commit keys, late-sector retraction, and rollback isolation.
+- `levitation_ckpt`: SQLite WAL checkpoint ledger (`levitation_versions`, `segment_batches`, `eddy_holds`, `step_audits`, `slice_audits`) using `BEGIN IMMEDIATE` optimistic concurrency, idempotent commit keys, late-sector retraction, durable calibration/clipping/sample audits, restored audit counters across restarts, and rollback isolation.
 - `propulsion_probe`: Six-topology equivalence verifier and `tracemalloc` linear-memory probe.
 
 ## HTTP API Reference

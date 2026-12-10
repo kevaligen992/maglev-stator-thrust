@@ -82,6 +82,75 @@ class CommitResult:
 
 
 @dataclass(frozen=True)
+class StepAuditRecord:
+    """Durable per-version audit snapshot persisted alongside a checkpoint."""
+
+    version: int
+    batch_key: str
+    parent_version: int
+    applied_samples: int
+    accumulated_samples: int
+    raw_grad_norm: float
+    clipped_grad_norm: float
+    was_clipped: bool
+    clip_ratio: float
+    calibration_amplitude: float
+    effective_lr: float
+    mean_sq_error: float
+    cumulative_clipped_steps: int
+    distinct_reading_count: int
+    audit_digest: str
+    created_at_ms: int
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SliceAuditRecord:
+    """Durable per-version telemetry slicing / truncation diagnostics."""
+
+    version: int
+    batch_key: str
+    input_count: int
+    active_count: int
+    dropped_future: int
+    dropped_stale_window: int
+    dropped_padding: int
+    dropped_coasting: int
+    dropped_invalid: int
+    dropped_duplicate_id: int
+    dropped_revoked_epoch: int
+    dropped_future_epoch: int
+    dropped_stale_epoch: int
+    accepted_late_backfill: int
+    created_at_ms: int
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SampleAuditTotals:
+    """Cumulative sample / truncation audit projected from durable ledgers."""
+
+    versions_committed: int
+    versions_rolled_back: int
+    total_applied_samples: int
+    total_samples_across_commits: int
+    total_clipped_steps: int
+    total_calibration_amplitude: float
+    last_accumulated_samples: int
+    distinct_reading_count: int
+    duplicate_sample_slots: int
+
+    def to_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        data["total_calibration_amplitude"] = round(self.total_calibration_amplitude, 12)
+        return data
+
+
+@dataclass(frozen=True)
 class RollbackResult:
     """Outcome of rolling back the checkpoint tip to a prior committed version."""
 

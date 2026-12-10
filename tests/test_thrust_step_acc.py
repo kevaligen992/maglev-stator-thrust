@@ -136,6 +136,47 @@ class TestThrustStepAcc(unittest.TestCase):
         self.assertEqual(trainer.state.weights, (0.1, 0.2, 0.3, 0.4))
         self.assertEqual(trainer.state.bias, 47.0)
 
+    def test_audit_reports_calibration_amplitude_and_cumulative_counters(self) -> None:
+        trainer = ThrustGradientAccumulator(initial_version=1)
+        buf = trainer.compute_micro_buffer(self.profile.standardized_features, self.readings, control_version=1)
+        before = trainer.state
+        _, audit = trainer.apply_buffer(buf, mean_speed_mps=90.0)
+        # Amplitude must equal the actual L2 parameter delta, which is
+        # effective_lr * clipped_grad_norm by construction.
+        delta_sq = sum((before.weights[i] - trainer.state.weights[i]) ** 2 for i in range(4))
+        delta_sq += (before.bias - trainer.state.bias) ** 2
+        self.assertAlmostEqual(audit.calibration_amplitude, delta_sq ** 0.5, places=14)
+        self.assertAlmostEqual(
+            audit.calibration_amplitude, audit.effective_lr * audit.clipped_grad_norm, places=14
+        )
+        self.assertEqual(audit.accumulated_samples, 8)
+        self.assertEqual(audit.cumulative_clipped_steps, trainer.state.clipped_steps)
+
+    def test_restored_counters_survive_reset_and_clip_audit_tracks_capping(self) -> None:
+        cfg = StepConfig(base_lr=0.5, l2_norm_cap=0.5)
+        trainer = ThrustGradientAccumulator(config=cfg, initial_version=1)
+        extreme = [
+            StatorReading(
+                reading_id="EXT-2", sector_id="SEC-X", substation_id="SUB-1",
+                event_ts_ms=1_000_000, airgap_mm=10.0, id_current_a=410.0, iq_current_a=680.0,
+                stator_temp_c=60.0, speed_mps=90.0, measured_thrust_n=300_000.0,
+            )
+        ]
+        buf = trainer.compute_micro_buffer([(2.0, -1.5, 3.0, 1.0)], extreme, control_version=1)
+        _, audit = trainer.apply_buffer(buf, mean_speed_mps=90.0)
+        self.assertTrue(audit.was_clipped)
+        self.assertLess(audit.clip_ratio, 1.0)
+        self.assertAlmostEqual(audit.clipped_grad_norm, 0.5, places=9)
+        restored = ThrustGradientAccumulator(
+            config=cfg, initial_weights=trainer.state.weights, initial_bias=trainer.state.bias,
+            initial_version=trainer.state.control_version,
+            initial_accumulated_samples=audit.accumulated_samples,
+            initial_clipped_steps=audit.cumulative_clipped_steps,
+            initial_effective_lr=audit.effective_lr,
+        )
+        self.assertEqual(restored.state.accumulated_samples, audit.accumulated_samples)
+        self.assertEqual(restored.state.clipped_steps, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

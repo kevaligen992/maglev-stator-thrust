@@ -128,6 +128,47 @@ class TestGuidewaySlices(unittest.TestCase):
         self.assertEqual(diag.dropped_coasting, 1)
         self.assertEqual(diag.dropped_future, 1)
 
+    def test_epoch_adjudication_rejects_revoked_and_future_but_admits_late_backfill(self) -> None:
+        policy = SlicePolicy(
+            cutoff_ts_ms=self.cutoff,
+            window_span_ms=60_000,
+            active_control_epoch=3,
+            late_backfill_grace_ms=5_000,
+            revoked_control_epochs=(2,),
+        )
+        readings = [
+            _make_reading("CURRENT", ts=self.cutoff - 500),
+            _make_reading("REVOKED", ts=self.cutoff - 600),
+            _make_reading("FUTURE", ts=self.cutoff - 700),
+            _make_reading("LATE_OK", ts=self.cutoff - 2_000),
+            _make_reading("LATE_EXPIRED", ts=self.cutoff - 20_000),
+        ]
+        readings[0] = StatorReading(**{**readings[0].__dict__, "control_epoch": 3})
+        readings[1] = StatorReading(**{**readings[1].__dict__, "control_epoch": 2})
+        readings[2] = StatorReading(**{**readings[2].__dict__, "control_epoch": 4})
+        readings[3] = StatorReading(**{**readings[3].__dict__, "control_epoch": 1})
+        readings[4] = StatorReading(**{**readings[4].__dict__, "control_epoch": 1})
+        active, diag = self.engine.filter_active_readings(readings, policy)
+        self.assertEqual([r.reading_id for r in active], ["LATE_OK", "CURRENT"])
+        self.assertEqual(diag.dropped_revoked_epoch, 1)
+        self.assertEqual(diag.dropped_future_epoch, 1)
+        self.assertEqual(diag.dropped_stale_epoch, 1)
+        self.assertEqual(diag.accepted_late_backfill, 1)
+
+    def test_epoch_alias_and_default_policy_disable_adjudication(self) -> None:
+        legacy_policy = SlicePolicy(cutoff_ts_ms=self.cutoff, expected_control_epoch=2)
+        readings = [
+            _make_reading("R_EPOCH1", ts=self.cutoff - 100),
+            _make_reading("R_EPOCH2", ts=self.cutoff - 200),
+        ]
+        readings[0] = StatorReading(**{**readings[0].__dict__, "control_epoch": 1})
+        readings[1] = StatorReading(**{**readings[1].__dict__, "control_epoch": 2})
+        active, _ = self.engine.filter_active_readings(readings, legacy_policy)
+        self.assertEqual(len(active), 1)
+        # Default policy (no active epoch configured) keeps every epoch.
+        plain, _ = self.engine.filter_active_readings(readings, self.policy)
+        self.assertEqual(len(plain), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

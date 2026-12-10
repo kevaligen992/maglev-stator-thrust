@@ -42,6 +42,29 @@ class GuidewaySliceEngine:
             return False
         return True
 
+    def classify_epoch(self, reading: StatorReading, policy: SlicePolicy) -> str:
+        """Adjudicate a reading's ``control_epoch`` against the active epoch policy.
+
+        Returns ``active`` when epoch adjudication is disabled (no active epoch
+        configured), ``late_backfill`` when the frame is from an older epoch but
+        its event timestamp is within ``late_backfill_grace_ms`` of the cutoff,
+        or one of ``revoked_epoch`` / ``future_epoch`` / ``stale_epoch``.
+        """
+        active_epoch = policy.resolved_control_epoch()
+        if active_epoch is None:
+            return "active"
+        epoch = reading.control_epoch
+        if epoch in policy.revoked_epoch_set():
+            return "revoked_epoch"
+        if epoch == active_epoch:
+            return "active"
+        if epoch > active_epoch:
+            return "future_epoch"
+        grace = policy.late_backfill_grace_ms
+        if grace > 0 and policy.cutoff_ts_ms - grace <= reading.event_ts_ms <= policy.cutoff_ts_ms:
+            return "late_backfill"
+        return "stale_epoch"
+
     def classify_slot(self, reading: StatorReading, policy: SlicePolicy) -> str:
         """Return 'active' or the specific exclusion reason for a reading slot."""
         if reading.is_padding:
@@ -54,7 +77,10 @@ class GuidewaySliceEngine:
             return "stale_window"
         if policy.exclude_coasting and reading.coasting_flag:
             return "coasting"
-        return "active" if self.is_finite_physical(reading, policy) else "invalid"
+        if not self.is_finite_physical(reading, policy):
+            return "invalid"
+        epoch_verdict = self.classify_epoch(reading, policy)
+        return "active" if epoch_verdict == "late_backfill" else epoch_verdict
 
     def compute_canonical_digest(self, readings: Sequence[StatorReading]) -> str:
         """Compute an order-invariant SHA-256 digest over canonicalized readings."""
@@ -79,11 +105,18 @@ class GuidewaySliceEngine:
         """Filter readings by causal headway, masks, and deduplicate by reading_id."""
         raw_list = list(readings)
         candidates: list[StatorReading] = []
-        counts = {"future": 0, "stale_window": 0, "padding": 0, "coasting": 0, "invalid": 0}
+        counts = {
+            "future": 0, "stale_window": 0, "padding": 0, "coasting": 0, "invalid": 0,
+            "revoked_epoch": 0, "future_epoch": 0, "stale_epoch": 0,
+        }
+        late_backfill = 0
+        active_epoch = policy.resolved_control_epoch()
         for item in raw_list:
             verdict = self.classify_slot(item, policy)
             if verdict == "active":
                 candidates.append(item)
+                if active_epoch is not None and item.control_epoch < active_epoch:
+                    late_backfill += 1
             else:
                 counts[verdict] += 1
 
@@ -107,6 +140,10 @@ class GuidewaySliceEngine:
             dropped_coasting=counts["coasting"],
             dropped_invalid=counts["invalid"],
             dropped_duplicate_id=dropped_dup,
+            dropped_revoked_epoch=counts["revoked_epoch"],
+            dropped_future_epoch=counts["future_epoch"],
+            dropped_stale_epoch=counts["stale_epoch"],
+            accepted_late_backfill=late_backfill,
         )
         return tuple(deduped), diagnostics
 

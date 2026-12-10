@@ -26,15 +26,28 @@ class ThrustGradientAccumulator:
         initial_weights: tuple[float, float, float, float] = (0.15, 0.35, 0.95, -0.10),
         initial_bias: float = 48.0,
         initial_version: int = 1,
+        initial_accumulated_samples: int = 0,
+        initial_clipped_steps: int = 0,
+        initial_effective_lr: float | None = None,
+        initial_last_grad_norm: float = 0.0,
     ) -> None:
         self._config = config or StepConfig()
         if self._config.base_lr <= 0.0 or self._config.l2_norm_cap <= 0.0:
             raise ValueError("base_lr and l2_norm_cap must be positive")
         if not (0.0 < self._config.speed_band_decay <= 1.0):
             raise ValueError("speed_band_decay must be in (0, 1]")
+        if initial_accumulated_samples < 0 or initial_clipped_steps < 0:
+            raise ValueError("initial audit counters must be non-negative")
         w = tuple(float(v) for v in initial_weights)
+        eff_lr = self._config.base_lr if initial_effective_lr is None else float(initial_effective_lr)
         self._state = ThrustModelState(
-            initial_version, (w[0], w[1], w[2], w[3]), float(initial_bias), 0, self._config.base_lr, 0.0, 0
+            initial_version,
+            (w[0], w[1], w[2], w[3]),
+            float(initial_bias),
+            int(initial_accumulated_samples),
+            eff_lr,
+            float(initial_last_grad_norm),
+            int(initial_clipped_steps),
         )
         self._pending = self.empty_buffer(initial_version)
 
@@ -160,7 +173,13 @@ class ThrustGradientAccumulator:
         old_ver = self._state.control_version
         eff_lr = self.compute_speed_band_lr(mean_speed_mps)
         if buffer.sample_count == 0 or buffer.weight_sum_units <= 0:
-            return self._state, StepAudit(old_ver, old_ver, 0, 0.0, 0.0, False, eff_lr, 0.0)
+            audit = StepAudit(
+                old_ver, old_ver, 0, 0.0, 0.0, False, eff_lr, 0.0,
+                calibration_amplitude=0.0, clip_ratio=1.0,
+                accumulated_samples=self._state.accumulated_samples,
+                cumulative_clipped_steps=self._state.clipped_steps,
+            )
+            return self._state, audit
 
         denom = Fraction(buffer.weight_sum_units, buffer.quant_scale)
         reg = self._config.l2_reg
@@ -176,17 +195,28 @@ class ThrustGradientAccumulator:
         was_clipped = raw_norm > cap and raw_norm > 0.0
         scale = (cap / raw_norm) if was_clipped else 1.0
         clipped_norm = raw_norm * scale
+        clip_ratio = scale if was_clipped else 1.0
 
-        new_w = tuple(self._state.weights[i] - eff_lr * avg_gw[i] * scale for i in range(4))
-        new_b = self._state.bias - eff_lr * avg_gb * scale
+        deltas = [eff_lr * avg_gw[i] * scale for i in range(4)]
+        delta_b = eff_lr * avg_gb * scale
+        calibration_amplitude = math.sqrt(math.fsum([d * d for d in deltas] + [delta_b * delta_b]))
+
+        new_w = tuple(self._state.weights[i] - deltas[i] for i in range(4))
+        new_b = self._state.bias - delta_b
         new_ver = old_ver + 1
+        new_samples = self._state.accumulated_samples + buffer.sample_count
+        new_clipped = self._state.clipped_steps + (1 if was_clipped else 0)
         self._state = ThrustModelState(
             new_ver, (new_w[0], new_w[1], new_w[2], new_w[3]), new_b,
-            self._state.accumulated_samples + buffer.sample_count,
-            eff_lr, clipped_norm, self._state.clipped_steps + (1 if was_clipped else 0),
+            new_samples, eff_lr, clipped_norm, new_clipped,
         )
         self._pending = self.empty_buffer(new_ver)
-        return self._state, StepAudit(old_ver, new_ver, buffer.sample_count, raw_norm, clipped_norm, was_clipped, eff_lr, mse)
+        audit = StepAudit(
+            old_ver, new_ver, buffer.sample_count, raw_norm, clipped_norm, was_clipped, eff_lr, mse,
+            calibration_amplitude=calibration_amplitude, clip_ratio=clip_ratio,
+            accumulated_samples=new_samples, cumulative_clipped_steps=new_clipped,
+        )
+        return self._state, audit
 
     def commit_pending_step(self, mean_speed_mps: float = 90.0) -> tuple[ThrustModelState, StepAudit]:
         return self.apply_buffer(self._pending, mean_speed_mps=mean_speed_mps)
@@ -197,12 +227,26 @@ class ThrustGradientAccumulator:
         weights: tuple[float, float, float, float],
         bias: float,
         accumulated_samples: int = 0,
+        clipped_steps: int = 0,
+        effective_lr: float | None = None,
+        last_grad_norm: float = 0.0,
     ) -> ThrustModelState:
-        """Reset parameters and discard any in-flight pending micro-batch gradients."""
+        """Reset parameters and discard any in-flight pending micro-batch gradients.
+
+        Audit counters (``accumulated_samples`` / ``clipped_steps``) can be
+        restored from a durable checkpoint so a restarted process does not lose
+        them; they default to zero when omitted.
+        """
+        if accumulated_samples < 0 or clipped_steps < 0:
+            raise ValueError("audit counters must be non-negative")
         self._state = ThrustModelState(
             control_version,
             (float(weights[0]), float(weights[1]), float(weights[2]), float(weights[3])),
-            float(bias), accumulated_samples, self._config.base_lr, 0.0, 0,
+            float(bias),
+            int(accumulated_samples),
+            self._config.base_lr if effective_lr is None else float(effective_lr),
+            float(last_grad_norm),
+            int(clipped_steps),
         )
         self._pending = self.empty_buffer(control_version)
         return self._state

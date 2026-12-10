@@ -7,7 +7,14 @@ from dataclasses import asdict, dataclass
 
 @dataclass(frozen=True)
 class SegmentAccumulator:
-    """Commutative, associative rational accumulator for one stator sector or aggregate."""
+    """Commutative, associative accumulator for one stator sector or aggregate.
+
+    All fields are plain integers over fixed denominators: thrust and airgap in
+    micro-units, weight sum on the ``WEIGHT_SCALE`` grid, and flux energy on the
+    ``ENERGY_SCALE`` grid. Fixed denominators keep merge, retraction, and
+    finalization linear in the telemetry volume instead of letting rational
+    denominators grow with every merge.
+    """
 
     sector_id: str
     active_count: int

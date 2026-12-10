@@ -195,6 +195,18 @@ class TestLevitationCkpt(unittest.TestCase):
         finally:
             pipe.close()
 
+    def test_duplicate_reading_across_batches_rejected_before_commit(self) -> None:
+        cutoff = 1_733_740_860_000
+        readings = PropulsionParityProbe().generate_guideway_telemetry(6, seed=1, cutoff_ts_ms=cutoff)
+        pipe = StatorPropulsionPipeline(":memory:")
+        try:
+            c1 = pipe.commit_batch("dup_a", 1, cutoff, readings[:3])
+            with self.assertRaises(ValueError):
+                pipe.commit_batch("dup_b", c1["active_version"], cutoff, readings[2:])
+            self.assertEqual(pipe.store.get_active_checkpoint().version, c1["active_version"])
+        finally:
+            pipe.close()
+
     def test_invalid_rollback_target_raises_value_error(self) -> None:
         store = LevitationCheckpointStore(":memory:")
         try:
@@ -202,6 +214,104 @@ class TestLevitationCkpt(unittest.TestCase):
                 store.rollback_to_version(99)
         finally:
             store.close()
+
+    def test_audit_records_persist_and_restore_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = str(Path(tmp) / "audit.sqlite3")
+            cutoff = 1_733_740_860_000
+            readings = PropulsionParityProbe().generate_guideway_telemetry(12, seed=23, cutoff_ts_ms=cutoff)
+            pipe = StatorPropulsionPipeline(db_file)
+            try:
+                c1 = pipe.commit_batch("audit_01", 1, cutoff, readings[:6], batch_size=2)
+                c2 = pipe.commit_batch("audit_02", c1["active_version"], cutoff, readings[6:], batch_size=2)
+                before = pipe.get_versions_state()
+                self.assertEqual(len(before["step_audits"]), 2)
+                self.assertEqual(len(before["slice_audits"]), 2)
+                self.assertGreater(before["sample_audit"]["total_calibration_amplitude"], 0.0)
+                self.assertEqual(before["sample_audit"]["last_accumulated_samples"], 12)
+                expected_samples = c2["step_audit"]["accumulated_samples"]
+            finally:
+                pipe.close()
+
+            reopened = StatorPropulsionPipeline(db_file)
+            try:
+                after = reopened.get_versions_state()
+                self.assertEqual(after["step_audits"], before["step_audits"])
+                self.assertEqual(after["slice_audits"], before["slice_audits"])
+                self.assertEqual(after["sample_audit"], before["sample_audit"])
+                self.assertEqual(reopened.trainer.state.accumulated_samples, expected_samples)
+                for audit in after["step_audits"]:
+                    self.assertIn("calibration_amplitude", audit)
+                    self.assertIn("clip_ratio", audit)
+                    self.assertIn("cumulative_clipped_steps", audit)
+            finally:
+                reopened.close()
+
+    def test_clip_statistics_persisted_when_gradient_capped(self) -> None:
+        from maglev_stator_thrust.thrust_step_acc import StepConfig
+
+        store = LevitationCheckpointStore(":memory:")
+        try:
+            from maglev_stator_thrust.pipeline import StatorPropulsionPipeline as Pipe
+            from maglev_stator_thrust.levitation_ckpt import StepAuditRecord
+
+            cutoff = 1_733_740_860_000
+            readings = PropulsionParityProbe().generate_guideway_telemetry(6, seed=9, cutoff_ts_ms=cutoff)
+            pipe = Pipe(":memory:", step_config=StepConfig(base_lr=0.9, l2_norm_cap=0.05))
+            try:
+                res = pipe.commit_batch("clip_01", 1, cutoff, readings, batch_size=2)
+                audit = res["step_audit"]
+                self.assertTrue(audit["was_clipped"])
+                self.assertLess(audit["clip_ratio"], 1.0)
+                rec = pipe.store.get_step_audit(res["active_version"])
+                self.assertIsInstance(rec, StepAuditRecord)
+                self.assertTrue(rec.was_clipped)
+                self.assertAlmostEqual(rec.calibration_amplitude, audit["calibration_amplitude"], places=15)
+                totals = pipe.store.sample_audit_totals()
+                self.assertEqual(totals.total_clipped_steps, 1)
+            finally:
+                pipe.close()
+        finally:
+            store.close()
+
+    def test_pipeline_epoch_adjudication_and_restart_rejects_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = str(Path(tmp) / "epoch.sqlite3")
+            cutoff = 1_733_740_860_000
+            template = PropulsionParityProbe().generate_guideway_telemetry(1, seed=3, cutoff_ts_ms=cutoff)[0]
+            def mk(rid: str, epoch: int, ts: int) -> "object":
+                from maglev_stator_thrust.guideway_slices import StatorReading
+                return StatorReading(
+                    rid, template.sector_id, template.substation_id, ts,
+                    9.9, 410.0, 680.0, 62.0, 95.0, 48_000.0, control_epoch=epoch,
+                )
+            mixed = [
+                mk("CUR", 2, cutoff - 1_000),
+                mk("OLD_FRESH", 1, cutoff - 2_000),
+                mk("OLD_EXPIRED", 1, cutoff - 30_000),
+                mk("FUTURE", 3, cutoff - 1_000),
+            ]
+            pipe = StatorPropulsionPipeline(db_file, control_epoch=2, late_backfill_grace_ms=5_000)
+            try:
+                res = pipe.commit_batch("epoch_01", 1, cutoff, mixed, batch_size=2)
+                audit = res["slice_audit"]
+                self.assertEqual(audit["accepted_late_backfill"], 1)
+                self.assertEqual(audit["dropped_stale_epoch"], 1)
+                self.assertEqual(audit["dropped_future_epoch"], 1)
+            finally:
+                pipe.close()
+
+            reopened = StatorPropulsionPipeline(db_file, control_epoch=2, late_backfill_grace_ms=5_000)
+            try:
+                with self.assertRaises(OptimisticLockConflict):
+                    reopened.commit_batch("epoch_stale", 1, cutoff, mixed)
+                # Idempotent replay still resolves against the persisted digest.
+                replay = reopened.commit_batch(
+                    "epoch_01", 1, cutoff, mixed, batch_size=2
+                )
+                self.assertTrue(replay["commit"]["idempotent_replay"])
+            finally:
+                reopened.close()
 
 
 if __name__ == "__main__":

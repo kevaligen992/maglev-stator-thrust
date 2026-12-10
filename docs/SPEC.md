@@ -38,6 +38,34 @@
 - `eddy_holds`:
   - `hold_id INTEGER PRIMARY KEY AUTOINCREMENT`
   - Records `version`, `sector_id`, `action` (`quarantine` or `attenuate`), `anomaly_score`, and `reason`.
+- `step_audits` (durable calibration audit, one row per committed version):
+  - `version INTEGER PRIMARY KEY`, `batch_key`, `parent_version`
+  - `applied_samples`, `accumulated_samples`, `cumulative_clipped_steps`
+  - `raw_grad_norm`, `clipped_grad_norm`, `was_clipped`, `clip_ratio`
+  - `calibration_amplitude` (true L2 norm of the applied parameter delta)
+  - `effective_lr`, `mean_sq_error`, `distinct_reading_count`, `audit_digest`, `created_at_ms`
+- `slice_audits` (durable truncation audit, one row per committed version):
+  - `version INTEGER PRIMARY KEY`, `batch_key`, `input_count`, `active_count`
+  - `dropped_future`, `dropped_stale_window`, `dropped_padding`, `dropped_coasting`, `dropped_invalid`, `dropped_duplicate_id`
+  - `dropped_revoked_epoch`, `dropped_future_epoch`, `dropped_stale_epoch`, `accepted_late_backfill`
+  - `created_at_ms`
+
+Audit rows are written inside the same `BEGIN IMMEDIATE` transaction as the version and segment rows, so calibration amplitude, clipping statistics, and cumulative sample counters survive process restarts and are never observably out of sync with the checkpoint tip.
+
+### Control-Epoch Adjudication
+
+Incoming readings carry a `control_epoch`. When a pipeline is constructed with an active `control_epoch`, the slicer adjudicates each frame:
+
+| Condition | Verdict |
+| --- | --- |
+| epoch in `revoked_control_epochs` | `revoked_epoch` (always rejected) |
+| epoch == active epoch | `active` |
+| epoch > active epoch | `future_epoch` (rejected) |
+| epoch < active epoch and event within `late_backfill_grace_ms` of cutoff | `late_backfill` (accepted) |
+| epoch < active epoch otherwise | `stale_epoch` (rejected) |
+
+Revoked epochs are rebuilt from durable `levitation_versions.status = 'rolled_back'` rows on startup, so rollback fencing follows version switches across restarts.
+
 
 ## 3. HTTP Endpoints
 
@@ -59,9 +87,12 @@ Request JSON:
   "cutoff_ts_ms": 1733740860000,
   "window_span_ms": 60000,
   "batch_size": 4,
+  "control_epoch": 2,
+  "late_backfill_grace_ms": 5000,
   "readings": []
 }
 ```
+`control_epoch` and `late_backfill_grace_ms` are optional per-request overrides of the pipeline's epoch policy; omitting them uses the server defaults.
 Responses:
 - `201 Created`: New checkpoint committed.
 - `200 OK`: Idempotent replay with matching `batch_key` and canonical digest.
@@ -69,7 +100,7 @@ Responses:
 - `409 Conflict`: Optimistic version mismatch, revoked control version, or divergent digest for an existing `batch_key`.
 
 ### `GET /api/v1/stator/versions`
-Returns `200 OK` with `active_version`, `model_state`, `global_thrust`, `revoked_versions`, `checkpoints`, `segment_batches`, and `eddy_holds`.
+Returns `200 OK` with `active_version`, `model_state`, `global_thrust`, `revoked_versions`, `checkpoints`, `segment_batches`, `eddy_holds`, `step_audits`, `slice_audits`, and a cumulative `sample_audit` summary (`versions_committed`, `versions_rolled_back`, `total_applied_samples`, `total_samples_across_commits`, `total_clipped_steps`, `total_calibration_amplitude`, `last_accumulated_samples`, `distinct_reading_count`, `duplicate_sample_slots`).
 
 ### `POST /api/v1/stator/retract`
 Request JSON: `{"batch_key": "...", "sector_id": "..."}`
@@ -83,7 +114,7 @@ Responses: `200 OK` with `rollback`, `active_version`, `revoked_versions`, resto
 
 - `demo`: Commits east/west sample payloads, verifies idempotent replay, and prints structured JSON diagnostics.
 - `bench --items N --batches B`: Emits `items`, `batches`, `total_elapsed_ms`, `throughput_items_per_sec`, `p95_ms`, and `peak_memory_kb`.
-- `fault-replay --items N`: Emits six-topology parity results, stale-version/retraction/rollback fault checks, and linear memory scaling probe JSON.
+- `fault-replay --items N`: Emits six-topology parity results, stale-version/retraction/rollback fault checks, durable-audit restart checks (`persisted_audit`, `sample_counters_restored`, epoch adjudication), and linear memory scaling probe JSON.
 - `serve --host H --port P --db PATH`: Serves the JSON HTTP API using `ThreadingHTTPServer`.
 
 ## 5. Phase-2 Schema Extensions

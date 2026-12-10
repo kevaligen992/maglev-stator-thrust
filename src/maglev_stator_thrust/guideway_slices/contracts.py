@@ -53,7 +53,17 @@ class StatorReading:
 
 @dataclass(frozen=True)
 class SlicePolicy:
-    """Causal headway window and physical mask rules for stator telemetry."""
+    """Causal headway window, control-epoch arbitration, and physical mask rules.
+
+    ``active_control_epoch`` enables control-version adjudication for incoming
+    telemetry frames. ``expected_control_epoch`` is an accepted alias used when
+    the active epoch is not supplied explicitly. Frames from a revoked epoch are
+    always rejected; frames from an older (stale) epoch are admitted only when
+    their event timestamp falls inside ``late_backfill_grace_ms`` of the cutoff,
+    which lets genuinely late backfill through without reopening expired
+    control versions indefinitely. Frames from a future epoch are rejected.
+    Leaving both epoch fields as ``None`` disables epoch adjudication.
+    """
 
     cutoff_ts_ms: int
     window_span_ms: int = 60_000
@@ -63,6 +73,19 @@ class SlicePolicy:
     min_temp_c: float = -40.0
     max_temp_c: float = 220.0
     exclude_coasting: bool = True
+    active_control_epoch: int | None = None
+    expected_control_epoch: int | None = None
+    late_backfill_grace_ms: int = 0
+    revoked_control_epochs: tuple[int, ...] = ()
+
+    def resolved_control_epoch(self) -> int | None:
+        """Return the active control epoch to enforce, honouring the alias field."""
+        if self.active_control_epoch is not None:
+            return self.active_control_epoch
+        return self.expected_control_epoch
+
+    def revoked_epoch_set(self) -> frozenset[int]:
+        return frozenset(self.revoked_control_epochs)
 
 
 @dataclass(frozen=True)
@@ -77,6 +100,13 @@ class SliceDiagnostics:
     dropped_coasting: int
     dropped_invalid: int
     dropped_duplicate_id: int
+    dropped_revoked_epoch: int = 0
+    dropped_future_epoch: int = 0
+    dropped_stale_epoch: int = 0
+    accepted_late_backfill: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)

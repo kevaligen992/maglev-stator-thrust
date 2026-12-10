@@ -144,18 +144,20 @@ def run_bench(items: int = 240, batches: int = 6) -> dict[str, Any]:
 
 
 def run_fault_replay_cli(items: int = 24) -> dict[str, Any]:
-    """Execute parity + stale-version + retraction + rollback fault replay."""
+    """Execute parity + stale-version + retraction + rollback + audit fault replay."""
     pipeline = StatorPropulsionPipeline(db_path=":memory:")
     probe = PropulsionParityProbe()
     try:
         fault_report = pipeline.run_fault_replay(sample_count=items)
+        audit_report = pipeline.run_audit_replay(sample_count=items)
         mem_report = probe.run_linear_memory_probe(sizes=(80, 160, 320), chunk_size=16)
         return {
             "command": "fault-replay",
             "parity_suite": fault_report["parity_suite"],
             "fault_checks": fault_report["fault_checks"],
+            "audit_checks": audit_report,
             "linear_memory_probe": mem_report.to_dict(),
-            "all_passed": fault_report["all_fault_checks_passed"] and mem_report.is_linear,
+            "all_passed": fault_report["all_fault_checks_passed"] and audit_report["all_passed"] and mem_report.is_linear,
         }
     finally:
         pipeline.close()
